@@ -251,7 +251,8 @@ describe("pickSummarizerModel", () => {
   const model = (id: string, provider: string) => ({ id, provider });
 
   it("prefers a candidate on the active provider", () => {
-    const picked = pickSummarizerModel(["deepseek-v4-flash"], "deepseek", {
+    const active = model("deepseek-v4-pro", "deepseek");
+    const picked = pickSummarizerModel(["deepseek-v4-flash"], active, {
       find: (provider, id) =>
         provider === "deepseek" && id === "deepseek-v4-flash"
           ? model(id, provider)
@@ -263,7 +264,8 @@ describe("pickSummarizerModel", () => {
   });
 
   it("falls back to a candidate on another provider with configured auth", () => {
-    const picked = pickSummarizerModel(["deepseek-v4-flash"], "deepseek", {
+    const active = model("deepseek-v4-pro", "deepseek");
+    const picked = pickSummarizerModel(["deepseek-v4-flash"], active, {
       find: () => undefined,
       getAvailable: () => [model("deepseek-v4-flash", "openrouter")],
     });
@@ -271,22 +273,34 @@ describe("pickSummarizerModel", () => {
     expect(picked).toEqual(model("deepseek-v4-flash", "openrouter"));
   });
 
-  it("ignores providers without configured auth instead of throwing", () => {
+  it("falls back to the active model when no candidate is available", () => {
     // Regression: the old implementation iterated modelRegistry.listProviders(),
     // which pi's ModelRegistry facade has never exposed, so this path threw a
-    // TypeError inside session_before_compact instead of returning undefined.
-    const picked = pickSummarizerModel(["deepseek-v4-flash"], "deepseek", {
+    // TypeError inside session_before_compact. The fake registry intentionally
+    // exposes only find() and getAvailable().
+    const active = model("deepseek-v4-pro", "deepseek");
+    const picked = pickSummarizerModel(["deepseek-v4-flash"], active, {
       find: () => undefined,
       getAvailable: () => [],
     });
 
-    expect(picked).toBeUndefined();
+    expect(picked).toEqual(active);
   });
 
-  it("returns undefined when the family has no candidates", () => {
-    const picked = pickSummarizerModel([], "deepseek", {
-      find: () => model("deepseek-flash", "deepseek"),
-      getAvailable: () => [model("deepseek-flash", "deepseek")],
+  it("falls back to the active model when the family has no candidates", () => {
+    const active = model("deepseek-flash", "deepseek");
+    const picked = pickSummarizerModel([], active, {
+      find: () => active,
+      getAvailable: () => [active],
+    });
+
+    expect(picked).toEqual(active);
+  });
+
+  it("returns undefined when there is no candidate and no active model", () => {
+    const picked = pickSummarizerModel([], undefined, {
+      find: () => undefined,
+      getAvailable: () => [],
     });
 
     expect(picked).toBeUndefined();

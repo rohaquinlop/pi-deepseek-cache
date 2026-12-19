@@ -1119,12 +1119,10 @@ export default function (pi: ExtensionAPI) {
  * configured auth, then the active model itself.
  */
 function resolveSummarizerModel(ctx: ExtensionContext) {
-  return (
-    pickSummarizerModel(
-      resolveSummarizerCandidates(ctx.model),
-      ctx.model?.provider,
-      ctx.modelRegistry,
-    ) ?? ctx.model
+  return pickSummarizerModel(
+    resolveSummarizerCandidates(ctx.model),
+    ctx.model,
+    ctx.modelRegistry,
   );
 }
 

@@ -288,18 +288,23 @@ export interface SummarizerRegistry<T extends SummarizerModelRef> {
  * Pick the summarizer for the active model's family.
  *
  * Preference order: each candidate on the active provider, then each candidate
- * on any provider with configured auth. Returns undefined when nothing matches,
- * so the caller can fall back to the active model.
+ * on any provider with configured auth, then the active model itself.
+ *
+ * The active-provider lookup deliberately does not re-check auth: this runs in
+ * an active session whose model already authenticates that provider. The auth
+ * filter for cross-provider candidates comes from `getAvailable()`.
  *
  * pi's extension-facing ModelRegistry has never exposed `listProviders()`;
  * scanning `getAvailable()` avoids that crash and skips providers the user has
  * no credentials for (for example a shared model id served by another gateway).
  */
 export function pickSummarizerModel<T extends SummarizerModelRef>(
-  candidates: string[],
-  activeProvider: string | undefined,
+  candidates: readonly string[],
+  activeModel: T | undefined,
   registry: SummarizerRegistry<T>,
 ): T | undefined {
+  const activeProvider = activeModel?.provider;
+
   if (activeProvider) {
     for (const candidate of candidates) {
       const found = registry.find(activeProvider, candidate);
@@ -313,7 +318,7 @@ export function pickSummarizerModel<T extends SummarizerModelRef>(
     if (found) return found;
   }
 
-  return undefined;
+  return activeModel;
 }
 
 /** OpenRouter vendor namespace for the active model's family. */
