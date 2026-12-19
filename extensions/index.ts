@@ -18,8 +18,9 @@
  *        warns when it changes — diagnosing what busted the cache.
  *
  *   P3 — Cache-friendly compaction: intercepts session_before_compact,
- *        summarizes with deepseek-v4-flash at temperature 0, and caches
- *        summaries by SHA-256 hash for deterministic, cache-stable replays.
+ *        summarizes with the active family's cheap model (falling back to the
+ *        active model) at temperature 0, and caches summaries by SHA-256 hash
+ *        for deterministic, cache-stable replays.
  *
  *   P4 — TUI overlays: /cache-stats and /cache-graph display hit-rate
  *        data, cost estimates, and ASCII trend charts as overlay popups.
@@ -1119,12 +1120,10 @@ export default function (pi: ExtensionAPI) {
  * configured auth, then the active model itself.
  */
 function resolveSummarizerModel(ctx: ExtensionContext) {
-  return (
-    pickSummarizerModel(
-      resolveSummarizerCandidates(ctx.model),
-      ctx.model?.provider,
-      ctx.modelRegistry,
-    ) ?? ctx.model
+  return pickSummarizerModel(
+    resolveSummarizerCandidates(ctx.model),
+    ctx.model,
+    ctx.modelRegistry,
   );
 }
 

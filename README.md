@@ -27,7 +27,7 @@ Pi's default system prompt embeds `Current date: YYYY-MM-DD` and `Current workin
 | **P0** | Date & CWD freeze | Root-cause fix — locks session date and directory, preventing daily/per-session cache bust |
 | **P1** | Hit-rate telemetry | Per-session hit rate shown as dimmed footer status line; /cache-stats & /cache-graph for detail |
 | **P2** | Prefix guard | SHA-256 hash diagnostics — tracks prefix breaks (viewable in /cache-stats) |
-| **P3** | Cache-friendly compaction | Deterministic summarization via deepseek-v4-flash at temperature 0, SHA-256 cached for stable replays |
+| **P3** | Cache-friendly compaction | Deterministic summarization via the family's cheap model at temperature 0 (falling back to the active model), SHA-256 cached for stable replays |
 | **P4** | TUI overlays | `/cache-stats` popup with hit rate, tokens, cost savings. `/cache-graph` ASCII trend chart |
 | **P5** | OpenRouter auto-pin | Pins every request to one cache-capable upstream so OpenRouter's load balancer can't bust the cache |
 
@@ -118,7 +118,7 @@ Clears all cached statistics, history, and summary cache — deletes all per-ses
 
 **P2 (Prefix guard):** On `before_provider_request`, SHA-256 hashes all messages except the last to fingerprint the prefix. Tracks when the hash changes — the break count is visible in `/cache-stats`.
 
-**P3 (Compaction):** On `session_before_compact`, summarizes conversation history with the active family's cheap summarizer — `deepseek-v4-flash`, or `mimo-v2.6-flash` then `mimo-v2.5` — at temperature 0. Both the history and the summarizer model ID feed the cache key, and summaries are SHA-256 cached for stable replays.
+**P3 (Compaction):** On `session_before_compact`, summarizes conversation history with the active family's cheap summarizer — `deepseek-v4-flash`, or `mimo-v2.6-flash` then `mimo-v2.5` — at temperature 0. It prefers a candidate on the active provider, then a candidate on any provider with configured auth, and falls back to the active session model if none is available, so compaction still runs. Both the history and the summarizer model ID feed the cache key, and summaries are SHA-256 cached for stable replays.
 
 **P4 (Overlays):** `/cache-stats` and `/cache-graph` render as TUI overlay popups (Esc to dismiss) with formatted hit-rate data and ASCII trend charts.
 
