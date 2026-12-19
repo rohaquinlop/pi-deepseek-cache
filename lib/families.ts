@@ -20,8 +20,10 @@ export interface CreditTier {
 export interface CacheFamily {
   id: string;
   match(model: { id: string; provider: string }): boolean;
-  /** Model-ID prefix → USD per 1M tokens. */
+  /** Model ID (bare, without vendor prefix) → USD per 1M tokens. */
   pricing: Record<string, PricingTier>;
+  /** Assumption shown in overlays when a registry price is used. */
+  pricingNote?: string;
   /** Model-ID prefix → plan credits per token. A `null` value marks a SKU
    * that has no published credit rate, so a shorter prefix cannot claim it. */
   credits?: Record<string, CreditTier | null>;
@@ -31,21 +33,21 @@ export interface CacheFamily {
   openRouterVendor: string;
 }
 
-/** Fallback USD tier when nothing else is known. */
-export const FALLBACK_PRICING: PricingTier = {
-  cacheHitPerM: 0.0028,
-  cacheMissPerM: 0.14,
-  outputPerM: 0.28,
-};
-
 // ─── DeepSeek pricing ──────────────────────────────────────────
-// Source: https://api-docs.deepseek.com/quick_start/pricing (verified 2026-06-22)
+// Source: https://api-docs.deepseek.com/quick_start/pricing (verified 2026-12-19)
+// Peak rates; off-peak rates are half of peak. Peak hours are 01:00-04:00 and
+// 06:00-10:00 UTC, Monday-Friday. The legacy IDs deepseek-v4-flash and
+// deepseek-v4-flash-vision-exp are still accepted and billed at the Flash price.
 
-const DEEPSEEK_FLASH: PricingTier = FALLBACK_PRICING;
+const DEEPSEEK_FLASH: PricingTier = {
+  cacheHitPerM: 0.006,
+  cacheMissPerM: 0.30,
+  outputPerM: 1.20,
+};
 const DEEPSEEK_PRO: PricingTier = {
-  cacheHitPerM: 0.003625,
-  cacheMissPerM: 0.435,
-  outputPerM: 0.87,
+  cacheHitPerM: 0.044,
+  cacheMissPerM: 1.32,
+  outputPerM: 3.96,
 };
 
 // ─── MiMo pricing ──────────────────────────────────────────────
@@ -98,10 +100,13 @@ export const CACHE_FAMILIES: CacheFamily[] = [
       modelTail(m.id).toLowerCase().startsWith("deepseek-") ||
       m.provider === "deepseek",
     pricing: {
+      "deepseek-flash": DEEPSEEK_FLASH,
       "deepseek-v4-flash": DEEPSEEK_FLASH,
+      "deepseek-v4-flash-vision-exp": DEEPSEEK_FLASH,
       "deepseek-v4-pro": DEEPSEEK_PRO,
     },
-    summarizerModels: ["deepseek-v4-flash"],
+    pricingNote: "DeepSeek peak rates; off-peak is 50% lower",
+    summarizerModels: ["deepseek-flash", "deepseek-v4-flash"],
     openRouterVendor: "deepseek",
   },
   {
@@ -133,11 +138,18 @@ export const CACHE_FAMILIES: CacheFamily[] = [
   },
 ];
 
+interface IndexedPricing {
+  tier: PricingTier;
+  note?: string;
+}
+
 /** Flat model-prefix → USD tier index built from every family. */
-const PRICING_INDEX: Record<string, PricingTier> = Object.assign(
-  {},
-  ...CACHE_FAMILIES.map((f) => f.pricing),
-);
+const PRICING_INDEX: Record<string, IndexedPricing> = {};
+for (const family of CACHE_FAMILIES) {
+  for (const [key, tier] of Object.entries(family.pricing)) {
+    PRICING_INDEX[key] = { tier, note: family.pricingNote };
+  }
+}
 
 // ─── Detection ─────────────────────────────────────────────────
 
@@ -182,35 +194,66 @@ export function longestPrefixMatch<T>(
   return bestKey === undefined ? undefined : table[bestKey];
 }
 
-/**
- * Resolve the USD tier for a model. Registry prices win. Pi model metadata is
- * the fallback for model IDs the registry does not list. The fallback tier is
- * the last resort.
- */
-export function resolvePricingTier(
-  model:
-    | {
-        id: string;
-        provider?: string;
-        cost?: { input?: number; cacheRead?: number; output?: number } | null;
-      }
-    | undefined,
-): PricingTier {
-  if (!model) return FALLBACK_PRICING;
+function exactMatch<T>(modelId: string, table: Record<string, T>): T | undefined {
+  return Object.prototype.hasOwnProperty.call(table, modelId)
+    ? table[modelId]
+    : undefined;
+}
 
-  const registry = longestPrefixMatch(modelTail(model.id), PRICING_INDEX);
-  if (registry) return registry;
+export type PricingSource = "registry" | "metadata";
+
+export interface ResolvedPricing {
+  tier: PricingTier;
+  source: PricingSource;
+  /** Assumption to surface in the overlay, if the price depends on one. */
+  note?: string;
+}
+
+type PricingModel =
+  | {
+      id: string;
+      provider?: string;
+      cost?: { input?: number; cacheRead?: number; output?: number } | null;
+    }
+  | undefined;
+
+/**
+ * Resolve the USD tier for a model and record where it came from. Registry
+ * prices win; pi model metadata is used for unlisted models that provide
+ * non-zero cache-read pricing. Returns undefined when no usable price exists,
+ * so callers can show savings as unavailable instead of pricing the model as
+ * an unrelated tier.
+ */
+export function resolvePricing(model: PricingModel): ResolvedPricing | undefined {
+  if (!model) return undefined;
+
+  const registry = exactMatch(modelTail(model.id), PRICING_INDEX);
+  if (registry) {
+    return {
+      tier: registry.tier,
+      source: "registry",
+      ...(registry.note ? { note: registry.note } : {}),
+    };
+  }
 
   const cacheRead = model.cost?.cacheRead ?? 0;
   if (cacheRead > 0) {
     return {
-      cacheHitPerM: cacheRead,
-      cacheMissPerM: model.cost?.input ?? 0,
-      outputPerM: model.cost?.output ?? 0,
+      tier: {
+        cacheHitPerM: cacheRead,
+        cacheMissPerM: model.cost?.input ?? 0,
+        outputPerM: model.cost?.output ?? 0,
+      },
+      source: "metadata",
     };
   }
 
-  return FALLBACK_PRICING;
+  return undefined;
+}
+
+/** Resolve the USD tier for a model, or undefined when no price is known. */
+export function resolvePricingTier(model: PricingModel): PricingTier | undefined {
+  return resolvePricing(model)?.tier;
 }
 
 /** Resolve the Token Plan credit tier, if the model has one. */
@@ -260,6 +303,39 @@ export function formatCredits(value: number): string {
     return `${n.toFixed(digits).replace(/\.0+$/, "")}${suffix} credits`;
   }
   return `${Math.round(value)} credits`;
+}
+
+/** Compact USD label, for example `$1.23` or `< $0.01`. */
+export function formatUsd(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "$0.00";
+  return value >= 0.01 ? `$${value.toFixed(2)}` : "< $0.01";
+}
+
+export interface SavingsDisplay {
+  pricing?: PricingTier;
+  creditTier?: CreditTier;
+  unit: "usd" | "credits";
+}
+
+/** Savings label for one session, or null when the unit has no tier. */
+export function formatSessionSavings(
+  stats: { cacheRead: number; input: number },
+  display: SavingsDisplay,
+): string | null {
+  if (display.unit === "credits") {
+    if (!display.creditTier) return "unavailable";
+    return formatCredits(
+      estimateCreditSavings(stats.cacheRead, display.creditTier),
+    );
+  }
+  if (!display.pricing) return "unavailable";
+  const { saved } = estimateSavings(
+    stats.cacheRead,
+    stats.input,
+    0,
+    display.pricing,
+  );
+  return formatUsd(saved);
 }
 
 // ─── Compaction and pin resolution ─────────────────────────────
@@ -335,38 +411,89 @@ export interface SessionStats {
   input: number;
   modelId?: string;
   provider?: string;
+  /** Pi model metadata captured at session time, for unlisted model IDs. */
+  cost?: { input?: number; cacheRead?: number; output?: number } | null;
 }
 
 export interface AggregateSavings {
   savedUsd: number;
   savedCredits: number;
+  /** Sessions with no usable price for their billing unit. */
+  unpricedSessions: number;
+  hasUsdSessions: boolean;
+  hasCreditSessions: boolean;
 }
 
 /**
  * Sum savings across stored sessions, pricing each session with its own model
- * tier and billing unit. Legacy sessions without a provider count as USD.
- * A token-plan session without a model ID adds no savings, because no credit
- * tier exists to price it.
+ * tier and billing unit. Legacy sessions without a provider are treated as USD
+ * and counted as unpriced if no model price resolves. Token-plan sessions with
+ * no credit tier (for example without a model ID) are also counted as unpriced.
  */
 export function aggregateSavings(
   sessions: Iterable<SessionStats>,
 ): AggregateSavings {
   let savedUsd = 0;
   let savedCredits = 0;
+  let unpricedSessions = 0;
+  let hasUsdSessions = false;
+  let hasCreditSessions = false;
 
   for (const session of sessions) {
     if (resolveDisplayUnit(session.provider) === "credits") {
+      hasCreditSessions = true;
       const tier = resolveCreditTier(session.modelId);
-      if (tier) savedCredits += estimateCreditSavings(session.cacheRead, tier);
+      if (tier) {
+        savedCredits += estimateCreditSavings(session.cacheRead, tier);
+      } else {
+        unpricedSessions += 1;
+      }
       continue;
     }
+    hasUsdSessions = true;
     const tier = resolvePricingTier(
       session.modelId
-        ? { id: session.modelId, provider: session.provider ?? "" }
+        ? {
+            id: session.modelId,
+            provider: session.provider ?? "",
+            cost: session.cost,
+          }
         : undefined,
     );
+    if (!tier) {
+      unpricedSessions += 1;
+      continue;
+    }
     savedUsd += estimateSavings(session.cacheRead, session.input, 0, tier).saved;
   }
 
-  return { savedUsd, savedCredits };
+  return {
+    savedUsd,
+    savedCredits,
+    unpricedSessions,
+    hasUsdSessions,
+    hasCreditSessions,
+  };
+}
+
+/** Format aggregate savings for the overlay; returns null when there is nothing to show. */
+export function formatAggregateSavings(agg: AggregateSavings): string | null {
+  const parts: string[] = [];
+  if (agg.savedUsd > 0) parts.push(formatUsd(agg.savedUsd));
+  if (agg.savedCredits > 0) parts.push(formatCredits(agg.savedCredits));
+
+  if (agg.unpricedSessions > 0) {
+    if (parts.length === 0) {
+      return `unavailable (${agg.unpricedSessions} unpriced)`;
+    }
+    parts.push(`${agg.unpricedSessions} unpriced`);
+    return parts.join(" + ");
+  }
+
+  if (parts.length === 0) {
+    if (agg.hasUsdSessions) parts.push(formatUsd(0));
+    if (agg.hasCreditSessions) parts.push(formatCredits(0));
+  }
+
+  return parts.length > 0 ? parts.join(" + ") : null;
 }

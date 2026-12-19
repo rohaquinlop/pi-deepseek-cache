@@ -16,7 +16,7 @@
 
 ## The Problem
 
-DeepSeek's API uses [prefix caching](https://api-docs.deepseek.com/guides/kv_cache/) — identical prompt prefixes served from disk cache at **50–120× lower cost** than fresh computation. But the cache only works when every byte from position 0 is identical across requests.
+DeepSeek's API uses [prefix caching](https://api-docs.deepseek.com/guides/kv_cache/) — identical prompt prefixes served from disk cache at **30–120× lower cost** than fresh computation. But the cache only works when every byte from position 0 is identical across requests.
 
 Pi's default system prompt embeds `Current date: YYYY-MM-DD` and `Current working directory: <cwd>` — dynamic values that change daily and per session, silently busting the entire prefix cache.
 
@@ -37,10 +37,18 @@ Input tokens, per million:
 
 | Model | Cache miss | Cache hit | Reduction |
 |-------|-----------|-----------|-----------|
-| **deepseek-v4-flash** | $0.14 | $0.0028 | 98% |
-| **deepseek-v4-pro** | $0.435 | $0.003625 | 99% |
+| **deepseek-flash** | $0.30 | $0.006 | 98% |
+| **deepseek-v4-pro** | $1.32 | $0.044 | 97% |
 | **mimo-v2.6-flash** | $0.14 | $0.0028 | 98% |
 | **mimo-v2.6-pro** | $0.435 | $0.0036 | 99% |
+
+DeepSeek prices above are peak rates; off-peak rates are half. Peak hours are
+01:00–04:00 and 06:00–10:00 UTC, Monday–Friday. The legacy
+`deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` IDs remain accepted and
+are billed at the Flash price. Estimated savings in `/cache-stats` use peak
+rates for DeepSeek, so off-peak savings are understated. Models with no known
+registry price or pi metadata are shown as unavailable instead of being priced
+as another model.
 
 Xiaomi Token Plans bill the same ratio in credits: 2 against 100 per token
 for flash, and 2.5 against 300 for pro. The extension shows raw credits saved
@@ -118,7 +126,7 @@ Clears all cached statistics, history, and summary cache — deletes all per-ses
 
 **P2 (Prefix guard):** On `before_provider_request`, SHA-256 hashes all messages except the last to fingerprint the prefix. Tracks when the hash changes — the break count is visible in `/cache-stats`.
 
-**P3 (Compaction):** On `session_before_compact`, summarizes conversation history with the active family's cheap summarizer — `deepseek-v4-flash`, or `mimo-v2.6-flash` then `mimo-v2.5` — at temperature 0. It prefers a candidate on the active provider, then a candidate on any provider with configured auth, and falls back to the active session model if none is available, so compaction still runs. Both the history and the summarizer model ID feed the cache key, and summaries are SHA-256 cached for stable replays.
+**P3 (Compaction):** On `session_before_compact`, summarizes conversation history with the active family's cheap summarizer — `deepseek-flash` (or legacy `deepseek-v4-flash`), or `mimo-v2.6-flash` then `mimo-v2.5` — at temperature 0. It prefers a candidate on the active provider, then a candidate on any provider with configured auth, and falls back to the active session model if none is available, so compaction still runs. Both the history and the summarizer model ID feed the cache key, and summaries are SHA-256 cached for stable replays.
 
 **P4 (Overlays):** `/cache-stats` and `/cache-graph` render as TUI overlay popups (Esc to dismiss) with formatted hit-rate data and ASCII trend charts.
 

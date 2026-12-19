@@ -6,16 +6,17 @@ import {
   type PricingTier,
 } from "../lib/helpers.js";
 
-// Explicit tiers — per-family pricing data lives in lib/families.ts.
+// Explicit fixtures for the cost math — per-family pricing lives in
+// lib/families.ts. These use DeepSeek's current peak rates.
 const FLASH: PricingTier = {
-  cacheHitPerM: 0.0028,
-  cacheMissPerM: 0.14,
-  outputPerM: 0.28,
+  cacheHitPerM: 0.006,
+  cacheMissPerM: 0.30,
+  outputPerM: 1.20,
 };
 const PRO: PricingTier = {
-  cacheHitPerM: 0.003625,
-  cacheMissPerM: 0.435,
-  outputPerM: 0.87,
+  cacheHitPerM: 0.044,
+  cacheMissPerM: 1.32,
+  outputPerM: 3.96,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -114,16 +115,17 @@ describe("estimateSavings", () => {
   });
 
   it("calculates savings for flash prices with known values", () => {
-    // 1M cache read tokens: cacheHitCost = 1M * 0.0028 / 1M = $0.0028
-    // Without cache: 1M * 0.14 / 1M = $0.14
-    // Saved = $0.14 - $0.0028 = $0.1372
+    // 1M cache read tokens: cacheHitCost = 1M * 0.006 / 1M = $0.006
+    // Without cache: 1M * 0.30 / 1M = $0.30
+    // Saved = $0.30 - $0.006 = $0.294
     const result = estimateSavings(1_000_000, 0, 0, FLASH);
-    expect(result.saved).toBeCloseTo(0.1372, 4);
+    expect(result.saved).toBeCloseTo(0.294, 4);
   });
 
   it("calculates savings for pro prices with known values", () => {
+    // Saved = $1.32 - $0.044 = $1.276
     const result = estimateSavings(1_000_000, 0, 0, PRO);
-    expect(result.saved).toBeCloseTo(0.431375, 4);
+    expect(result.saved).toBeCloseTo(1.276, 4);
   });
 
   it("pro estimates differ from flash for same token counts", () => {
