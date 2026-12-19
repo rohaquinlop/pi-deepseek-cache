@@ -11,6 +11,7 @@ import {
   resolveCreditTier,
   resolveDisplayUnit,
   resolveOpenRouterVendor,
+  resolvePricing,
   resolvePricingTier,
   resolveSummarizerCandidates,
 } from "../lib/families.js";
@@ -116,33 +117,62 @@ describe("resolvePricingTier", () => {
     expect(tier.cacheHitPerM).toBe(0.0028);
   });
 
-  it("keeps DeepSeek prices", () => {
-    expect(resolvePricingTier({ id: "deepseek-v4-flash", provider: "nan" }).cacheHitPerM).toBe(0.0028);
-    expect(resolvePricingTier({ id: "deepseek-v4-pro", provider: "nan" }).cacheHitPerM).toBe(0.003625);
+  it("uses DeepSeek's current peak prices for the canonical id", () => {
+    expect(resolvePricingTier({ id: "deepseek-flash", provider: "deepseek" })).toEqual({
+      cacheHitPerM: 0.006,
+      cacheMissPerM: 0.3,
+      outputPerM: 1.2,
+    });
+    expect(resolvePricingTier({ id: "deepseek-v4-pro", provider: "deepseek" })).toEqual({
+      cacheHitPerM: 0.044,
+      cacheMissPerM: 1.32,
+      outputPerM: 3.96,
+    });
+  });
+
+  it("bills legacy DeepSeek flash ids at the flash price", () => {
+    const canonical = resolvePricingTier({ id: "deepseek-flash", provider: "deepseek" });
+    expect(resolvePricingTier({ id: "deepseek-v4-flash", provider: "nan" })).toEqual(canonical);
+    expect(
+      resolvePricingTier({ id: "deepseek-v4-flash-vision-exp", provider: "deepseek" }),
+    ).toEqual(canonical);
+  });
+
+  it("records the pricing source and peak-rate note", () => {
+    const resolved = resolvePricing({ id: "deepseek/deepseek-flash", provider: "openrouter" });
+    expect(resolved?.source).toBe("registry");
+    expect(resolved?.note).toMatch(/peak/i);
   });
 
   it("falls back to pi metadata for unlisted models", () => {
-    const tier = resolvePricingTier({
+    const resolved = resolvePricing({
       id: "mimo-v2.7-flash",
       provider: "xiaomi",
       cost: { input: 0.2, cacheRead: 0.004, output: 0.4 },
     });
-    expect(tier.cacheHitPerM).toBe(0.004);
-    expect(tier.cacheMissPerM).toBe(0.2);
-    expect(tier.outputPerM).toBe(0.4);
+    expect(resolved?.source).toBe("metadata");
+    expect(resolved?.note).toBeUndefined();
+    expect(resolved?.tier.cacheHitPerM).toBe(0.004);
+    expect(resolved?.tier.cacheMissPerM).toBe(0.2);
+    expect(resolved?.tier.outputPerM).toBe(0.4);
   });
 
-  it("ignores zero metadata costs and uses the fallback", () => {
+  it("returns undefined when metadata costs are zero and no registry price exists", () => {
     const tier = resolvePricingTier({
       id: "mimo-v2.7-flash",
       provider: "xiaomi-token-plan-sgp",
       cost: { input: 0, cacheRead: 0, output: 0 },
     });
-    expect(tier.cacheHitPerM).toBe(0.0028);
+    expect(tier).toBeUndefined();
   });
 
-  it("returns the fallback for undefined", () => {
-    expect(resolvePricingTier(undefined).cacheHitPerM).toBe(0.0028);
+  it("returns undefined for unmatched DeepSeek ids instead of pricing them as flash", () => {
+    expect(resolvePricingTier({ id: "deepseek-chat", provider: "deepseek" })).toBeUndefined();
+    expect(resolvePricing({ id: "deepseek-unknown", provider: "deepseek" })).toBeUndefined();
+  });
+
+  it("returns undefined for undefined", () => {
+    expect(resolvePricingTier(undefined)).toBeUndefined();
   });
 });
 
@@ -168,6 +198,7 @@ describe("resolveCreditTier", () => {
   it("returns undefined for ultraspeed and unknown models", () => {
     expect(resolveCreditTier("mimo-v2.6-pro-ultraspeed")).toBeUndefined();
     expect(resolveCreditTier("mimo-v2.5-pro-ultraspeed")).toBeUndefined();
+    expect(resolveCreditTier("deepseek-flash")).toBeUndefined();
     expect(resolveCreditTier("deepseek-v4-flash")).toBeUndefined();
     expect(resolveCreditTier(undefined)).toBeUndefined();
   });
@@ -237,6 +268,7 @@ describe("resolveSummarizerCandidates", () => {
 
   it("returns the DeepSeek preference list", () => {
     expect(resolveSummarizerCandidates({ id: "deepseek-v4-pro", provider: "nan" })).toEqual([
+      "deepseek-flash",
       "deepseek-v4-flash",
     ]);
   });
@@ -326,11 +358,12 @@ describe("resolveOpenRouterVendor", () => {
 describe("aggregateSavings", () => {
   it("sums USD sessions with their own tiers", () => {
     const result = aggregateSavings([
-      { cacheRead: 1_000_000, input: 0, modelId: "deepseek-v4-flash", provider: "nan" },
-      { cacheRead: 1_000_000, input: 0, modelId: "deepseek-v4-flash", provider: "nan" },
+      { cacheRead: 1_000_000, input: 0, modelId: "deepseek-flash", provider: "deepseek" },
+      { cacheRead: 1_000_000, input: 0, modelId: "deepseek-flash", provider: "deepseek" },
     ]);
-    expect(result.savedUsd).toBeCloseTo(0.2744, 4);
+    expect(result.savedUsd).toBeCloseTo(0.588, 4);
     expect(result.savedCredits).toBe(0);
+    expect(result.unpricedSessions).toBe(0);
   });
 
   it("sums credit sessions", () => {
@@ -344,11 +377,12 @@ describe("aggregateSavings", () => {
     ]);
     expect(result.savedCredits).toBe(297_500_000);
     expect(result.savedUsd).toBe(0);
+    expect(result.unpricedSessions).toBe(0);
   });
 
   it("keeps both units when sessions mix", () => {
     const result = aggregateSavings([
-      { cacheRead: 1_000_000, input: 0, modelId: "deepseek-v4-flash", provider: "nan" },
+      { cacheRead: 1_000_000, input: 0, modelId: "deepseek-flash", provider: "deepseek" },
       {
         cacheRead: 1_000_000,
         input: 0,
@@ -356,14 +390,24 @@ describe("aggregateSavings", () => {
         provider: "xiaomi-token-plan-cn",
       },
     ]);
-    expect(result.savedUsd).toBeCloseTo(0.1372, 4);
+    expect(result.savedUsd).toBeCloseTo(0.294, 4);
     expect(result.savedCredits).toBe(98_000_000);
+    expect(result.unpricedSessions).toBe(0);
   });
 
-  it("treats legacy sessions without model or provider as USD", () => {
+  it("counts legacy sessions without model or provider as unpriced", () => {
     const result = aggregateSavings([{ cacheRead: 1_000_000, input: 0 }]);
-    expect(result.savedUsd).toBeCloseTo(0.1372, 4);
+    expect(result.savedUsd).toBe(0);
     expect(result.savedCredits).toBe(0);
+    expect(result.unpricedSessions).toBe(1);
+  });
+
+  it("counts unmatched USD model ids as unpriced instead of using flash rates", () => {
+    const result = aggregateSavings([
+      { cacheRead: 1_000_000, input: 0, modelId: "deepseek-chat", provider: "deepseek" },
+    ]);
+    expect(result.savedUsd).toBe(0);
+    expect(result.unpricedSessions).toBe(1);
   });
 
   it("adds no savings for a token-plan session without a model ID", () => {
@@ -372,10 +416,15 @@ describe("aggregateSavings", () => {
     ]);
     expect(result.savedUsd).toBe(0);
     expect(result.savedCredits).toBe(0);
+    expect(result.unpricedSessions).toBe(0);
   });
 
   it("returns zeros for an empty list", () => {
-    expect(aggregateSavings([])).toEqual({ savedUsd: 0, savedCredits: 0 });
+    expect(aggregateSavings([])).toEqual({
+      savedUsd: 0,
+      savedCredits: 0,
+      unpricedSessions: 0,
+    });
   });
 });
 

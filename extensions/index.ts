@@ -83,7 +83,6 @@ import {
   type PricingTier,
 } from "../lib/helpers.js";
 import {
-  FALLBACK_PRICING,
   aggregateSavings,
   estimateCreditSavings,
   formatCredits,
@@ -92,7 +91,7 @@ import {
   resolveCreditTier,
   resolveDisplayUnit,
   resolveOpenRouterVendor,
-  resolvePricingTier,
+  resolvePricing,
   resolveSummarizerCandidates,
   type CreditTier,
 } from "../lib/families.js";
@@ -136,10 +135,12 @@ type AggregateStats = PersistedStats & {
   sessionCount: number;
   savedUsd: number;
   savedCredits: number;
+  unpricedSessions: number;
 };
 
 interface DisplayContext {
-  pricing: PricingTier;
+  pricing?: PricingTier;
+  pricingNote?: string;
   creditTier?: CreditTier;
   unit: "usd" | "credits";
 }
@@ -323,7 +324,13 @@ async function aggregateAllSessionsAsync(): Promise<AggregateStats> {
   let sessions: PersistedStats[] = [];
   try {
     if (!existsSync(STATS_DIR)) {
-      return { ...agg, sessionCount: 0, savedUsd: 0, savedCredits: 0 };
+      return {
+        ...agg,
+        sessionCount: 0,
+        savedUsd: 0,
+        savedCredits: 0,
+        unpricedSessions: 0,
+      };
     }
     const files = readdirSync(STATS_DIR); // directory listing is fast — sync is fine
 
@@ -351,12 +358,13 @@ async function aggregateAllSessionsAsync(): Promise<AggregateStats> {
   } catch {
     // best-effort
   }
-  const { savedUsd, savedCredits } = aggregateSavings(sessions);
+  const { savedUsd, savedCredits, unpricedSessions } = aggregateSavings(sessions);
   return {
     ...agg,
     sessionCount: sessions.length,
     savedUsd,
     savedCredits,
+    unpricedSessions,
   };
 }
 
@@ -472,7 +480,7 @@ class CacheStatsOverlay implements Focusable {
     this.done = done;
     this.aggregate = aggregate;
     if (prefixBreaks !== undefined) this.prefixBreaks = prefixBreaks;
-    this.display = display ?? { pricing: FALLBACK_PRICING, unit: "usd" };
+    this.display = display ?? { unit: "usd" };
     if (pin !== undefined) this.pin = pin;
   }
 
@@ -491,6 +499,7 @@ class CacheStatsOverlay implements Focusable {
       if (!creditTier) return null;
       return formatCredits(estimateCreditSavings(s.cacheRead, creditTier));
     }
+    if (!pricing) return "unavailable";
     const { saved } = estimateSavings(s.cacheRead, s.input, 0, pricing);
     return this.formatUsd(saved);
   }
@@ -499,11 +508,15 @@ class CacheStatsOverlay implements Focusable {
     const agg = this.aggregate;
     if (!agg) return null;
     const parts: string[] = [];
-    if (agg.savedUsd > 0 || agg.savedCredits <= 0) {
+    if (agg.savedUsd > 0 || (agg.savedCredits <= 0 && agg.unpricedSessions === 0)) {
       parts.push(this.formatUsd(agg.savedUsd));
     }
     if (agg.savedCredits > 0) parts.push(formatCredits(agg.savedCredits));
-    return parts.join(" + ");
+    if (agg.unpricedSessions > 0) {
+      if (parts.length === 0) return `unavailable (${agg.unpricedSessions} unpriced)`;
+      parts.push(`${agg.unpricedSessions} unpriced`);
+    }
+    return parts.length > 0 ? parts.join(" + ") : null;
   }
 
   private sectionBlock(
@@ -606,6 +619,9 @@ class CacheStatsOverlay implements Focusable {
           `  ${th.fg("dim", "Prefix breaks".padEnd(18))}${th.fg("accent", String(this.prefixBreaks))}`,
         ),
       );
+    }
+    if (this.display.pricingNote) {
+      lines.push(row(`  ${th.fg("dim", this.display.pricingNote)}`));
     }
     lines.push(row(` ${th.fg("dim", "Esc / Enter to close")}`));
     lines.push(th.fg("border", `╰${"─".repeat(inner)}╯`));
@@ -1012,8 +1028,10 @@ export default function (pi: ExtensionAPI) {
       const agg = await aggregateAllSessionsAsync();
       const model = ctx.model;
       const vendor = resolveOpenRouterVendor(model);
+      const resolvedPricing = resolvePricing(model);
       const display: DisplayContext = {
-        pricing: resolvePricingTier(model),
+        pricing: resolvedPricing?.tier,
+        pricingNote: resolvedPricing?.note,
         creditTier: resolveCreditTier(model?.id),
         unit: resolveDisplayUnit(model?.provider),
       };

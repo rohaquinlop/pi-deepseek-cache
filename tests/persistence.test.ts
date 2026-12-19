@@ -355,6 +355,7 @@ describe("async aggregation", () => {
       sessionCount: number;
       savedUsd: number;
       savedCredits: number;
+      unpricedSessions: number;
     }
 
     const mockResults: AggregatedStats = {
@@ -365,6 +366,7 @@ describe("async aggregation", () => {
       sessionCount: 2,
       savedUsd: 0.42,
       savedCredits: 0,
+      unpricedSessions: 0,
     };
 
     // Verify the shape matches what CacheStatsOverlay expects
@@ -375,5 +377,6 @@ describe("async aggregation", () => {
     expect(mockResults).toHaveProperty("sessionCount");
     expect(mockResults).toHaveProperty("savedUsd");
     expect(mockResults).toHaveProperty("savedCredits");
+    expect(mockResults).toHaveProperty("unpricedSessions");
   });
 });

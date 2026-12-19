@@ -22,6 +22,8 @@ export interface CacheFamily {
   match(model: { id: string; provider: string }): boolean;
   /** Model-ID prefix → USD per 1M tokens. */
   pricing: Record<string, PricingTier>;
+  /** Assumption shown in overlays when a registry price is used. */
+  pricingNote?: string;
   /** Model-ID prefix → plan credits per token. A `null` value marks a SKU
    * that has no published credit rate, so a shorter prefix cannot claim it. */
   credits?: Record<string, CreditTier | null>;
@@ -31,21 +33,21 @@ export interface CacheFamily {
   openRouterVendor: string;
 }
 
-/** Fallback USD tier when nothing else is known. */
-export const FALLBACK_PRICING: PricingTier = {
-  cacheHitPerM: 0.0028,
-  cacheMissPerM: 0.14,
-  outputPerM: 0.28,
-};
-
 // ─── DeepSeek pricing ──────────────────────────────────────────
-// Source: https://api-docs.deepseek.com/quick_start/pricing (verified 2026-06-22)
+// Source: https://api-docs.deepseek.com/quick_start/pricing (verified 2026-12-19)
+// Peak rates; off-peak rates are half of peak. The legacy IDs
+// deepseek-v4-flash and deepseek-v4-flash-vision-exp are still accepted and
+// billed at the Flash price.
 
-const DEEPSEEK_FLASH: PricingTier = FALLBACK_PRICING;
+const DEEPSEEK_FLASH: PricingTier = {
+  cacheHitPerM: 0.006,
+  cacheMissPerM: 0.30,
+  outputPerM: 1.20,
+};
 const DEEPSEEK_PRO: PricingTier = {
-  cacheHitPerM: 0.003625,
-  cacheMissPerM: 0.435,
-  outputPerM: 0.87,
+  cacheHitPerM: 0.044,
+  cacheMissPerM: 1.32,
+  outputPerM: 3.96,
 };
 
 // ─── MiMo pricing ──────────────────────────────────────────────
@@ -98,10 +100,12 @@ export const CACHE_FAMILIES: CacheFamily[] = [
       modelTail(m.id).toLowerCase().startsWith("deepseek-") ||
       m.provider === "deepseek",
     pricing: {
+      "deepseek-flash": DEEPSEEK_FLASH,
       "deepseek-v4-flash": DEEPSEEK_FLASH,
       "deepseek-v4-pro": DEEPSEEK_PRO,
     },
-    summarizerModels: ["deepseek-v4-flash"],
+    pricingNote: "DeepSeek peak rates; off-peak is 50% lower",
+    summarizerModels: ["deepseek-flash", "deepseek-v4-flash"],
     openRouterVendor: "deepseek",
   },
   {
@@ -133,11 +137,18 @@ export const CACHE_FAMILIES: CacheFamily[] = [
   },
 ];
 
+interface IndexedPricing {
+  tier: PricingTier;
+  note?: string;
+}
+
 /** Flat model-prefix → USD tier index built from every family. */
-const PRICING_INDEX: Record<string, PricingTier> = Object.assign(
-  {},
-  ...CACHE_FAMILIES.map((f) => f.pricing),
-);
+const PRICING_INDEX: Record<string, IndexedPricing> = {};
+for (const family of CACHE_FAMILIES) {
+  for (const [key, tier] of Object.entries(family.pricing)) {
+    PRICING_INDEX[key] = { tier, note: family.pricingNote };
+  }
+}
 
 // ─── Detection ─────────────────────────────────────────────────
 
@@ -182,35 +193,60 @@ export function longestPrefixMatch<T>(
   return bestKey === undefined ? undefined : table[bestKey];
 }
 
+export type PricingSource = "registry" | "metadata";
+
+export interface ResolvedPricing {
+  tier: PricingTier;
+  source: PricingSource;
+  /** Assumption to surface in the overlay, if the price depends on one. */
+  note?: string;
+}
+
+type PricingModel =
+  | {
+      id: string;
+      provider?: string;
+      cost?: { input?: number; cacheRead?: number; output?: number } | null;
+    }
+  | undefined;
+
 /**
- * Resolve the USD tier for a model. Registry prices win. Pi model metadata is
- * the fallback for model IDs the registry does not list. The fallback tier is
- * the last resort.
+ * Resolve the USD tier for a model and record where it came from. Registry
+ * prices win; pi model metadata is used for unlisted models that provide
+ * non-zero cache-read pricing. Returns undefined when no usable price exists,
+ * so callers can show savings as unavailable instead of pricing the model as
+ * an unrelated tier.
  */
-export function resolvePricingTier(
-  model:
-    | {
-        id: string;
-        provider?: string;
-        cost?: { input?: number; cacheRead?: number; output?: number } | null;
-      }
-    | undefined,
-): PricingTier {
-  if (!model) return FALLBACK_PRICING;
+export function resolvePricing(model: PricingModel): ResolvedPricing | undefined {
+  if (!model) return undefined;
 
   const registry = longestPrefixMatch(modelTail(model.id), PRICING_INDEX);
-  if (registry) return registry;
+  if (registry) {
+    return {
+      tier: registry.tier,
+      source: "registry",
+      ...(registry.note ? { note: registry.note } : {}),
+    };
+  }
 
   const cacheRead = model.cost?.cacheRead ?? 0;
   if (cacheRead > 0) {
     return {
-      cacheHitPerM: cacheRead,
-      cacheMissPerM: model.cost?.input ?? 0,
-      outputPerM: model.cost?.output ?? 0,
+      tier: {
+        cacheHitPerM: cacheRead,
+        cacheMissPerM: model.cost?.input ?? 0,
+        outputPerM: model.cost?.output ?? 0,
+      },
+      source: "metadata",
     };
   }
 
-  return FALLBACK_PRICING;
+  return undefined;
+}
+
+/** Resolve the USD tier for a model, or undefined when no price is known. */
+export function resolvePricingTier(model: PricingModel): PricingTier | undefined {
+  return resolvePricing(model)?.tier;
 }
 
 /** Resolve the Token Plan credit tier, if the model has one. */
@@ -340,6 +376,8 @@ export interface SessionStats {
 export interface AggregateSavings {
   savedUsd: number;
   savedCredits: number;
+  /** USD sessions that had no usable price and were excluded from savedUsd. */
+  unpricedSessions: number;
 }
 
 /**
@@ -353,6 +391,7 @@ export function aggregateSavings(
 ): AggregateSavings {
   let savedUsd = 0;
   let savedCredits = 0;
+  let unpricedSessions = 0;
 
   for (const session of sessions) {
     if (resolveDisplayUnit(session.provider) === "credits") {
@@ -365,8 +404,12 @@ export function aggregateSavings(
         ? { id: session.modelId, provider: session.provider ?? "" }
         : undefined,
     );
+    if (!tier) {
+      unpricedSessions += 1;
+      continue;
+    }
     savedUsd += estimateSavings(session.cacheRead, session.input, 0, tier).saved;
   }
 
-  return { savedUsd, savedCredits };
+  return { savedUsd, savedCredits, unpricedSessions };
 }
