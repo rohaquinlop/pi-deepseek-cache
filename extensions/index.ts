@@ -68,7 +68,6 @@ import { join } from "node:path";
 import {
   todayISO,
   calcHitRate,
-  estimateSavings,
   isDateFrozen,
   isCwdFrozen,
   applyDateFreeze,
@@ -80,12 +79,11 @@ import {
   mergePinLookupResult,
   type OpenRouterEndpoint,
   type PinCacheEntry,
-  type PricingTier,
 } from "../lib/helpers.js";
 import {
   aggregateSavings,
-  estimateCreditSavings,
-  formatCredits,
+  formatAggregateSavings,
+  formatSessionSavings,
   isCacheOptimizedModel,
   pickSummarizerModel,
   resolveCreditTier,
@@ -93,7 +91,7 @@ import {
   resolveOpenRouterVendor,
   resolvePricing,
   resolveSummarizerCandidates,
-  type CreditTier,
+  type SavingsDisplay,
 } from "../lib/families.js";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -127,6 +125,8 @@ interface PersistedStats {
   /** Model and provider of the session, for correct multi-model aggregates. */
   modelId?: string;
   provider?: string;
+  /** Pi model metadata, for pricing unlisted model IDs in aggregates. */
+  cost?: { input?: number; cacheRead?: number; output?: number } | null;
   /** P5: set once auto-pin injection has occurred this session. */
   openrouterPinned?: boolean;
 }
@@ -138,11 +138,8 @@ type AggregateStats = PersistedStats & {
   unpricedSessions: number;
 };
 
-interface DisplayContext {
-  pricing?: PricingTier;
+interface DisplayContext extends SavingsDisplay {
   pricingNote?: string;
-  creditTier?: CreditTier;
-  unit: "usd" | "credits";
 }
 
 interface HistoryPoint {
@@ -488,37 +485,6 @@ class CacheStatsOverlay implements Focusable {
     if (matchesKey(data, "escape") || matchesKey(data, "return")) this.done();
   }
 
-  private formatUsd(saved: number): string {
-    if (saved <= 0) return "$0.00";
-    return saved >= 0.01 ? `$${saved.toFixed(2)}` : "< $0.01";
-  }
-
-  private sessionSavings(s: PersistedStats): string | null {
-    const { unit, creditTier, pricing } = this.display;
-    if (unit === "credits") {
-      if (!creditTier) return null;
-      return formatCredits(estimateCreditSavings(s.cacheRead, creditTier));
-    }
-    if (!pricing) return "unavailable";
-    const { saved } = estimateSavings(s.cacheRead, s.input, 0, pricing);
-    return this.formatUsd(saved);
-  }
-
-  private aggregateSavingsText(): string | null {
-    const agg = this.aggregate;
-    if (!agg) return null;
-    const parts: string[] = [];
-    if (agg.savedUsd > 0 || (agg.savedCredits <= 0 && agg.unpricedSessions === 0)) {
-      parts.push(this.formatUsd(agg.savedUsd));
-    }
-    if (agg.savedCredits > 0) parts.push(formatCredits(agg.savedCredits));
-    if (agg.unpricedSessions > 0) {
-      if (parts.length === 0) return `unavailable (${agg.unpricedSessions} unpriced)`;
-      parts.push(`${agg.unpricedSessions} unpriced`);
-    }
-    return parts.length > 0 ? parts.join(" + ") : null;
-  }
-
   private sectionBlock(
     title: string,
     s: PersistedStats,
@@ -530,7 +496,9 @@ class CacheStatsOverlay implements Focusable {
     const { cacheRead, input, cacheWrite, turns } = s;
     const hitRate = calcHitRate(cacheRead, input, cacheWrite).toFixed(1);
     const savings =
-      savingsText === undefined ? this.sessionSavings(s) : savingsText;
+      savingsText === undefined
+        ? formatSessionSavings(s, this.display)
+        : savingsText;
     const pad = (s: string) =>
       s + " ".repeat(Math.max(0, inner - visibleWidth(s)));
     const row = (s: string) =>
@@ -595,7 +563,7 @@ class CacheStatsOverlay implements Focusable {
             turns: this.aggregate.turns,
           },
           `${this.aggregate.turns}`,
-          this.aggregateSavingsText(),
+          formatAggregateSavings(this.aggregate),
         ),
       );
     }
@@ -855,6 +823,7 @@ export default function (pi: ExtensionAPI) {
     cacheWrite += u.cacheWrite ?? 0;
     turns += 1;
 
+    const modelCost = ctx.model?.cost;
     const stats: PersistedStats = {
       cacheRead,
       input,
@@ -862,6 +831,15 @@ export default function (pi: ExtensionAPI) {
       turns,
       modelId: ctx.model?.id,
       provider: ctx.model?.provider,
+      ...(modelCost
+        ? {
+            cost: {
+              input: modelCost.input,
+              cacheRead: modelCost.cacheRead,
+              output: modelCost.output,
+            },
+          }
+        : {}),
     };
     if (openrouterPinnedThisSession) stats.openrouterPinned = true;
     scheduleSaveStats(stats, sessionId);

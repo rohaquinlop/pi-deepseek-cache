@@ -20,7 +20,7 @@ export interface CreditTier {
 export interface CacheFamily {
   id: string;
   match(model: { id: string; provider: string }): boolean;
-  /** Model-ID prefix → USD per 1M tokens. */
+  /** Model ID (bare, without vendor prefix) → USD per 1M tokens. */
   pricing: Record<string, PricingTier>;
   /** Assumption shown in overlays when a registry price is used. */
   pricingNote?: string;
@@ -35,9 +35,9 @@ export interface CacheFamily {
 
 // ─── DeepSeek pricing ──────────────────────────────────────────
 // Source: https://api-docs.deepseek.com/quick_start/pricing (verified 2026-12-19)
-// Peak rates; off-peak rates are half of peak. The legacy IDs
-// deepseek-v4-flash and deepseek-v4-flash-vision-exp are still accepted and
-// billed at the Flash price.
+// Peak rates; off-peak rates are half of peak. Peak hours are 01:00-04:00 and
+// 06:00-10:00 UTC, Monday-Friday. The legacy IDs deepseek-v4-flash and
+// deepseek-v4-flash-vision-exp are still accepted and billed at the Flash price.
 
 const DEEPSEEK_FLASH: PricingTier = {
   cacheHitPerM: 0.006,
@@ -102,6 +102,7 @@ export const CACHE_FAMILIES: CacheFamily[] = [
     pricing: {
       "deepseek-flash": DEEPSEEK_FLASH,
       "deepseek-v4-flash": DEEPSEEK_FLASH,
+      "deepseek-v4-flash-vision-exp": DEEPSEEK_FLASH,
       "deepseek-v4-pro": DEEPSEEK_PRO,
     },
     pricingNote: "DeepSeek peak rates; off-peak is 50% lower",
@@ -193,6 +194,12 @@ export function longestPrefixMatch<T>(
   return bestKey === undefined ? undefined : table[bestKey];
 }
 
+function exactMatch<T>(modelId: string, table: Record<string, T>): T | undefined {
+  return Object.prototype.hasOwnProperty.call(table, modelId)
+    ? table[modelId]
+    : undefined;
+}
+
 export type PricingSource = "registry" | "metadata";
 
 export interface ResolvedPricing {
@@ -220,7 +227,7 @@ type PricingModel =
 export function resolvePricing(model: PricingModel): ResolvedPricing | undefined {
   if (!model) return undefined;
 
-  const registry = longestPrefixMatch(modelTail(model.id), PRICING_INDEX);
+  const registry = exactMatch(modelTail(model.id), PRICING_INDEX);
   if (registry) {
     return {
       tier: registry.tier,
@@ -298,6 +305,39 @@ export function formatCredits(value: number): string {
   return `${Math.round(value)} credits`;
 }
 
+/** Compact USD label, for example `$1.23` or `< $0.01`. */
+export function formatUsd(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "$0.00";
+  return value >= 0.01 ? `$${value.toFixed(2)}` : "< $0.01";
+}
+
+export interface SavingsDisplay {
+  pricing?: PricingTier;
+  creditTier?: CreditTier;
+  unit: "usd" | "credits";
+}
+
+/** Savings label for one session, or null when the unit has no tier. */
+export function formatSessionSavings(
+  stats: { cacheRead: number; input: number },
+  display: SavingsDisplay,
+): string | null {
+  if (display.unit === "credits") {
+    if (!display.creditTier) return "unavailable";
+    return formatCredits(
+      estimateCreditSavings(stats.cacheRead, display.creditTier),
+    );
+  }
+  if (!display.pricing) return "unavailable";
+  const { saved } = estimateSavings(
+    stats.cacheRead,
+    stats.input,
+    0,
+    display.pricing,
+  );
+  return formatUsd(saved);
+}
+
 // ─── Compaction and pin resolution ─────────────────────────────
 
 /** Summarizer candidates for the active model's family. */
@@ -371,20 +411,24 @@ export interface SessionStats {
   input: number;
   modelId?: string;
   provider?: string;
+  /** Pi model metadata captured at session time, for unlisted model IDs. */
+  cost?: { input?: number; cacheRead?: number; output?: number } | null;
 }
 
 export interface AggregateSavings {
   savedUsd: number;
   savedCredits: number;
-  /** USD sessions that had no usable price and were excluded from savedUsd. */
+  /** Sessions with no usable price for their billing unit. */
   unpricedSessions: number;
+  hasUsdSessions: boolean;
+  hasCreditSessions: boolean;
 }
 
 /**
  * Sum savings across stored sessions, pricing each session with its own model
- * tier and billing unit. Legacy sessions without a provider count as USD.
- * A token-plan session without a model ID adds no savings, because no credit
- * tier exists to price it.
+ * tier and billing unit. Legacy sessions without a provider are treated as USD
+ * and counted as unpriced if no model price resolves. Token-plan sessions with
+ * no credit tier (for example without a model ID) are also counted as unpriced.
  */
 export function aggregateSavings(
   sessions: Iterable<SessionStats>,
@@ -392,16 +436,28 @@ export function aggregateSavings(
   let savedUsd = 0;
   let savedCredits = 0;
   let unpricedSessions = 0;
+  let hasUsdSessions = false;
+  let hasCreditSessions = false;
 
   for (const session of sessions) {
     if (resolveDisplayUnit(session.provider) === "credits") {
+      hasCreditSessions = true;
       const tier = resolveCreditTier(session.modelId);
-      if (tier) savedCredits += estimateCreditSavings(session.cacheRead, tier);
+      if (tier) {
+        savedCredits += estimateCreditSavings(session.cacheRead, tier);
+      } else {
+        unpricedSessions += 1;
+      }
       continue;
     }
+    hasUsdSessions = true;
     const tier = resolvePricingTier(
       session.modelId
-        ? { id: session.modelId, provider: session.provider ?? "" }
+        ? {
+            id: session.modelId,
+            provider: session.provider ?? "",
+            cost: session.cost,
+          }
         : undefined,
     );
     if (!tier) {
@@ -411,5 +467,33 @@ export function aggregateSavings(
     savedUsd += estimateSavings(session.cacheRead, session.input, 0, tier).saved;
   }
 
-  return { savedUsd, savedCredits, unpricedSessions };
+  return {
+    savedUsd,
+    savedCredits,
+    unpricedSessions,
+    hasUsdSessions,
+    hasCreditSessions,
+  };
+}
+
+/** Format aggregate savings for the overlay; returns null when there is nothing to show. */
+export function formatAggregateSavings(agg: AggregateSavings): string | null {
+  const parts: string[] = [];
+  if (agg.savedUsd > 0) parts.push(formatUsd(agg.savedUsd));
+  if (agg.savedCredits > 0) parts.push(formatCredits(agg.savedCredits));
+
+  if (agg.unpricedSessions > 0) {
+    if (parts.length === 0) {
+      return `unavailable (${agg.unpricedSessions} unpriced)`;
+    }
+    parts.push(`${agg.unpricedSessions} unpriced`);
+    return parts.join(" + ");
+  }
+
+  if (parts.length === 0) {
+    if (agg.hasUsdSessions) parts.push(formatUsd(0));
+    if (agg.hasCreditSessions) parts.push(formatCredits(0));
+  }
+
+  return parts.length > 0 ? parts.join(" + ") : null;
 }

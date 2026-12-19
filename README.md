@@ -16,7 +16,7 @@
 
 ## The Problem
 
-DeepSeek's API uses [prefix caching](https://api-docs.deepseek.com/guides/kv_cache/) — identical prompt prefixes served from disk cache at **50–120× lower cost** than fresh computation. But the cache only works when every byte from position 0 is identical across requests.
+DeepSeek's API uses [prefix caching](https://api-docs.deepseek.com/guides/kv_cache/) — identical prompt prefixes served from disk cache at **30–120× lower cost** than fresh computation. But the cache only works when every byte from position 0 is identical across requests.
 
 Pi's default system prompt embeds `Current date: YYYY-MM-DD` and `Current working directory: <cwd>` — dynamic values that change daily and per session, silently busting the entire prefix cache.
 
@@ -42,7 +42,8 @@ Input tokens, per million:
 | **mimo-v2.6-flash** | $0.14 | $0.0028 | 98% |
 | **mimo-v2.6-pro** | $0.435 | $0.0036 | 99% |
 
-DeepSeek prices above are peak rates; off-peak rates are half. The legacy
+DeepSeek prices above are peak rates; off-peak rates are half. Peak hours are
+01:00–04:00 and 06:00–10:00 UTC, Monday–Friday. The legacy
 `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` IDs remain accepted and
 are billed at the Flash price. Estimated savings in `/cache-stats` use peak
 rates for DeepSeek, so off-peak savings are understated. Models with no known

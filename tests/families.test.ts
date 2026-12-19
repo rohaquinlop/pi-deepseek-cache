@@ -4,7 +4,9 @@ import {
   aggregateSavings,
   estimateCreditSavings,
   findFamily,
+  formatAggregateSavings,
   formatCredits,
+  formatSessionSavings,
   isCacheOptimizedModel,
   longestPrefixMatch,
   pickSummarizerModel,
@@ -86,34 +88,34 @@ describe("longestPrefixMatch", () => {
 
 describe("resolvePricingTier", () => {
   it("returns flash pricing for mimo-v2.6-flash", () => {
-    const tier = resolvePricingTier({ id: "mimo-v2.6-flash", provider: "xiaomi" });
+    const tier = resolvePricingTier({ id: "mimo-v2.6-flash", provider: "xiaomi" })!;
     expect(tier.cacheHitPerM).toBe(0.0028);
     expect(tier.cacheMissPerM).toBe(0.14);
     expect(tier.outputPerM).toBe(0.28);
   });
 
   it("returns pro pricing for mimo-v2.6-pro", () => {
-    const tier = resolvePricingTier({ id: "mimo-v2.6-pro", provider: "xiaomi" });
+    const tier = resolvePricingTier({ id: "mimo-v2.6-pro", provider: "xiaomi" })!;
     expect(tier.cacheHitPerM).toBe(0.0036);
     expect(tier.cacheMissPerM).toBe(0.435);
   });
 
   it("gives mimo-v2.6-pro-ultraspeed its own tier", () => {
-    const tier = resolvePricingTier({ id: "mimo-v2.6-pro-ultraspeed", provider: "xiaomi" });
+    const tier = resolvePricingTier({ id: "mimo-v2.6-pro-ultraspeed", provider: "xiaomi" })!;
     expect(tier.cacheHitPerM).toBe(0.036);
     expect(tier.cacheMissPerM).toBe(4.35);
     expect(tier.outputPerM).toBe(8.7);
   });
 
   it("gives mimo-v2.5-pro-ultraspeed its own tier", () => {
-    const tier = resolvePricingTier({ id: "mimo-v2.5-pro-ultraspeed", provider: "xiaomi" });
+    const tier = resolvePricingTier({ id: "mimo-v2.5-pro-ultraspeed", provider: "xiaomi" })!;
     expect(tier.cacheHitPerM).toBe(0.0108);
     expect(tier.cacheMissPerM).toBe(1.305);
     expect(tier.outputPerM).toBe(2.61);
   });
 
   it("resolves vendor-prefixed IDs", () => {
-    const tier = resolvePricingTier({ id: "xiaomi/mimo-v2.6-flash", provider: "openrouter" });
+    const tier = resolvePricingTier({ id: "xiaomi/mimo-v2.6-flash", provider: "openrouter" })!;
     expect(tier.cacheHitPerM).toBe(0.0028);
   });
 
@@ -166,9 +168,18 @@ describe("resolvePricingTier", () => {
     expect(tier).toBeUndefined();
   });
 
-  it("returns undefined for unmatched DeepSeek ids instead of pricing them as flash", () => {
+  it("returns undefined for unmatched or prefix-suffixed ids", () => {
     expect(resolvePricingTier({ id: "deepseek-chat", provider: "deepseek" })).toBeUndefined();
     expect(resolvePricing({ id: "deepseek-unknown", provider: "deepseek" })).toBeUndefined();
+    expect(
+      resolvePricingTier({ id: "deepseek-v4-flash-lite", provider: "deepseek" }),
+    ).toBeUndefined();
+    expect(
+      resolvePricingTier({ id: "deepseek-v4-pro-lite", provider: "deepseek" }),
+    ).toBeUndefined();
+    expect(
+      resolvePricingTier({ id: "mimo-v2.6-flash-lite", provider: "xiaomi" }),
+    ).toBeUndefined();
   });
 
   it("returns undefined for undefined", () => {
@@ -364,6 +375,35 @@ describe("aggregateSavings", () => {
     expect(result.savedUsd).toBeCloseTo(0.588, 4);
     expect(result.savedCredits).toBe(0);
     expect(result.unpricedSessions).toBe(0);
+    expect(result.hasUsdSessions).toBe(true);
+    expect(result.hasCreditSessions).toBe(false);
+  });
+
+  it("prices unlisted USD sessions from persisted pi metadata", () => {
+    const result = aggregateSavings([
+      {
+        cacheRead: 1_000_000,
+        input: 0,
+        modelId: "mimo-v2.7-flash",
+        provider: "xiaomi",
+        cost: { input: 0.2, cacheRead: 0.004, output: 0.4 },
+      },
+    ]);
+    expect(result.savedUsd).toBeCloseTo(0.196, 4);
+    expect(result.unpricedSessions).toBe(0);
+  });
+
+  it("prefers registry prices over persisted metadata", () => {
+    const result = aggregateSavings([
+      {
+        cacheRead: 1_000_000,
+        input: 0,
+        modelId: "deepseek-flash",
+        provider: "deepseek",
+        cost: { input: 99, cacheRead: 99, output: 99 },
+      },
+    ]);
+    expect(result.savedUsd).toBeCloseTo(0.294, 4);
   });
 
   it("sums credit sessions", () => {
@@ -378,6 +418,8 @@ describe("aggregateSavings", () => {
     expect(result.savedCredits).toBe(297_500_000);
     expect(result.savedUsd).toBe(0);
     expect(result.unpricedSessions).toBe(0);
+    expect(result.hasUsdSessions).toBe(false);
+    expect(result.hasCreditSessions).toBe(true);
   });
 
   it("keeps both units when sessions mix", () => {
@@ -393,6 +435,8 @@ describe("aggregateSavings", () => {
     expect(result.savedUsd).toBeCloseTo(0.294, 4);
     expect(result.savedCredits).toBe(98_000_000);
     expect(result.unpricedSessions).toBe(0);
+    expect(result.hasUsdSessions).toBe(true);
+    expect(result.hasCreditSessions).toBe(true);
   });
 
   it("counts legacy sessions without model or provider as unpriced", () => {
@@ -400,6 +444,7 @@ describe("aggregateSavings", () => {
     expect(result.savedUsd).toBe(0);
     expect(result.savedCredits).toBe(0);
     expect(result.unpricedSessions).toBe(1);
+    expect(result.hasUsdSessions).toBe(true);
   });
 
   it("counts unmatched USD model ids as unpriced instead of using flash rates", () => {
@@ -410,13 +455,25 @@ describe("aggregateSavings", () => {
     expect(result.unpricedSessions).toBe(1);
   });
 
-  it("adds no savings for a token-plan session without a model ID", () => {
-    const result = aggregateSavings([
+  it("counts token-plan sessions without a credit tier as unpriced", () => {
+    const missingModel = aggregateSavings([
       { cacheRead: 1_000_000, input: 0, provider: "xiaomi-token-plan-ams" },
     ]);
-    expect(result.savedUsd).toBe(0);
-    expect(result.savedCredits).toBe(0);
-    expect(result.unpricedSessions).toBe(0);
+    expect(missingModel.savedUsd).toBe(0);
+    expect(missingModel.savedCredits).toBe(0);
+    expect(missingModel.unpricedSessions).toBe(1);
+    expect(missingModel.hasCreditSessions).toBe(true);
+
+    const noCreditTier = aggregateSavings([
+      {
+        cacheRead: 1_000_000,
+        input: 0,
+        modelId: "mimo-v2.6-pro-ultraspeed",
+        provider: "xiaomi-token-plan-sgp",
+      },
+    ]);
+    expect(noCreditTier.savedCredits).toBe(0);
+    expect(noCreditTier.unpricedSessions).toBe(1);
   });
 
   it("returns zeros for an empty list", () => {
@@ -424,7 +481,122 @@ describe("aggregateSavings", () => {
       savedUsd: 0,
       savedCredits: 0,
       unpricedSessions: 0,
+      hasUsdSessions: false,
+      hasCreditSessions: false,
     });
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Overlay savings formatting
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("formatSessionSavings", () => {
+  const flash = {
+    cacheHitPerM: 0.006,
+    cacheMissPerM: 0.30,
+    outputPerM: 1.20,
+  };
+  const flashCredits = {
+    cacheHitPerToken: 2,
+    cacheMissPerToken: 100,
+    outputPerToken: 200,
+  };
+
+  it("formats USD savings from the resolved tier", () => {
+    expect(
+      formatSessionSavings(
+        { cacheRead: 1_000_000, input: 0 },
+        { pricing: flash, unit: "usd" },
+      ),
+    ).toBe("$0.29");
+  });
+
+  it("shows unavailable when USD pricing is missing", () => {
+    expect(
+      formatSessionSavings({ cacheRead: 1_000_000, input: 0 }, { unit: "usd" }),
+    ).toBe("unavailable");
+  });
+
+  it("formats credit savings from the credit tier", () => {
+    expect(
+      formatSessionSavings(
+        { cacheRead: 1_000_000, input: 0 },
+        { creditTier: flashCredits, unit: "credits" },
+      ),
+    ).toBe("98M credits");
+  });
+
+  it("shows unavailable when credit pricing is missing", () => {
+    expect(
+      formatSessionSavings(
+        { cacheRead: 1_000_000, input: 0 },
+        { unit: "credits" },
+      ),
+    ).toBe("unavailable");
+  });
+});
+
+describe("formatAggregateSavings", () => {
+  const agg = (overrides: Partial<Parameters<typeof formatAggregateSavings>[0]>) => ({
+    savedUsd: 0,
+    savedCredits: 0,
+    unpricedSessions: 0,
+    hasUsdSessions: false,
+    hasCreditSessions: false,
+    ...overrides,
+  });
+
+  it("formats priced USD only", () => {
+    expect(formatAggregateSavings(agg({ savedUsd: 0.42, hasUsdSessions: true }))).toBe(
+      "$0.42",
+    );
+  });
+
+  it("shows unavailable for unpriced USD only", () => {
+    expect(
+      formatAggregateSavings(agg({ unpricedSessions: 1, hasUsdSessions: true })),
+    ).toBe("unavailable (1 unpriced)");
+  });
+
+  it("formats mixed USD and credits", () => {
+    expect(
+      formatAggregateSavings(
+        agg({
+          savedUsd: 0.42,
+          savedCredits: 98_000_000,
+          hasUsdSessions: true,
+          hasCreditSessions: true,
+        }),
+      ),
+    ).toBe("$0.42 + 98M credits");
+  });
+
+  it("formats credit-only aggregates including zero savings", () => {
+    expect(
+      formatAggregateSavings(
+        agg({ savedCredits: 98_000_000, hasCreditSessions: true }),
+      ),
+    ).toBe("98M credits");
+    expect(formatAggregateSavings(agg({ hasCreditSessions: true }))).toBe(
+      "0 credits",
+    );
+  });
+
+  it("appends unpriced session count to priced savings", () => {
+    expect(
+      formatAggregateSavings(
+        agg({
+          savedCredits: 98_000_000,
+          unpricedSessions: 1,
+          hasCreditSessions: true,
+        }),
+      ),
+    ).toBe("98M credits + 1 unpriced");
+  });
+
+  it("returns null when there are no sessions or savings", () => {
+    expect(formatAggregateSavings(agg({}))).toBeNull();
   });
 });
 
